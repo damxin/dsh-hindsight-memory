@@ -1,0 +1,13 @@
+# dsh-hindsight-memory — bundle patch layer.
+#
+# Installing this package into a profile (`dsh plugin --profile <name> add dsh-hindsight-memory`)
+# appends it to `dsh.profile.bundles`; this patch is then applied as that
+# bundle's layer and loads the package's main entry as a plain Cordis plugin
+# with the default configuration below. Override any key with a higher-priority
+# insert targeting id `hindsight-memory` (e.g. in the profile cordis.patch.yml).
+- insert:
+    - id: hindsight-memory
+      name: dsh-hindsight-memory
+      config:
+        apiUrl: http://127.0.0.1:28888
+        bankId: dsh
