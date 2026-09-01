@@ -1,9 +1,17 @@
 {
   "name": "dsh-hindsight-memory",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Hindsight long-term memory for DeepSeek Harness: auto-recall context injection before each agent step (agent/pre-step) and auto-retain of each finished turn (session/event).",
   "type": "module",
   "main": "lib/index.js",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jackyytche/dsh-hindsight-memory.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jackyytche/dsh-hindsight-memory/issues"
+  },
+  "homepage": "https://github.com/jackyytche/dsh-hindsight-memory#readme",
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
