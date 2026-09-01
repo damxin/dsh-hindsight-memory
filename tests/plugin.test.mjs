@@ -87,6 +87,48 @@ assert.deepEqual(recallBody.types, ["observation"]);
 assert.equal(recallBody.budget, "low");
 console.log("OK  pre-step injects plugin-sourced memory message (recall body valid)");
 
+// --- pre-step: <system-reminder> blocks are stripped from the query ---------
+calls.length = 0;
+const reminderMsg = {
+	role: "user",
+	content: [
+		{
+			type: "text",
+			text: "<system-reminder>\nA skill is a reusable set of task-specific instructions...\n</system-reminder>"
+		},
+		{ type: "text", text: "Alice 现在住在哪个城市？" }
+	],
+	source: { kind: "user" }
+};
+const dReminder = await preStep(
+	{ agent: fakeAgent(), turn: 1, step: 1, signal },
+	async () => ({ kind: "enter", messages: [reminderMsg] })
+);
+assert.equal(dReminder.messages.length, 2, "injection still happens for reminder-carrying messages");
+assert.equal(
+	JSON.parse(calls[0].init.body).query,
+	"Alice 现在住在哪个城市？",
+	"system-reminder text never becomes the recall query"
+);
+console.log("OK  <system-reminder> blocks stripped from recall query");
+
+// --- pre-step: reminder-only message does not recall ------------------------
+calls.length = 0;
+const onlyReminderMsg = {
+	role: "user",
+	content: [
+		{ type: "text", text: "<system-reminder>\nCurrent runtime context snapshot...\n</system-reminder>" }
+	],
+	source: { kind: "user" }
+};
+const dOnlyReminder = await preStep(
+	{ agent: fakeAgent(), turn: 1, step: 1, signal },
+	async () => ({ kind: "enter", messages: [onlyReminderMsg] })
+);
+assert.equal(dOnlyReminder.messages.length, 1, "nothing injected when only reminders remain");
+assert.equal(calls.length, 0, "no recall call for reminder-only messages");
+console.log("OK  reminder-only user text skips recall entirely");
+
 // --- pre-step: query falls back to session history -------------------------
 calls.length = 0;
 const agentWithHistory = fakeAgent([
