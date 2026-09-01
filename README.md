@@ -48,7 +48,7 @@
         recallBudget: low                     # low / mid / high
         recallTypes: [observation]            # 只注入蒸馏后的观察层
         maxQueryChars: 800
-        recallTimeoutMs: 3000
+        recallTimeoutMs: 8000                 # 服务端冷启动首个 recall 可能偏慢
         maxMemories: 8
         maxBlockChars: 4000
         retainContext: conversation between the DSH agent and the user
