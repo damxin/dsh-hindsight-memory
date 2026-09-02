@@ -27,7 +27,7 @@
 | 启用开关 | `enabled` | 关闭后立即停止注入与留存 |
 | API URL | `apiUrl` | Hindsight API 地址 |
 | API KEY | `apiKey` | Bearer Token，留空不认证 |
-| BANK ID | `bankId` | 记忆库名，可改成 hermes 的 bank 以共享记忆 |
+| BANK ID | `bankId` | 记忆库名，多端指向同一 bank 即可共享记忆 |
 | Recall Budget | `recallBudget` | low / mid / high 三档 |
 
 每字段支持「重置」（回退到组合层配置值）；保存失败时保留草稿可修正重试。
