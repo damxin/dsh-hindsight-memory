@@ -1,5 +1,6 @@
 /**
- * Local logic test for dsh-hindsight-memory (no network, mock fetch + ctx).
+ * Local logic test for dsh-hindsight-memory on DeepSeek Harness 0.2.0-rc.1.
+ * No network: fetch and the cordis context are mocked.
  * Run: node tests/plugin.test.mjs
  */
 import assert from "node:assert/strict";
@@ -24,15 +25,30 @@ globalThis.fetch = async (url, init) => {
 	return { ok: true, json: async () => ({ success: true }) };
 };
 
+/** A full turn's events pushed through the observer one append at a time. */
+function append(sessionListener, session, ...events) {
+	for (const event of events) sessionListener(session, event);
+}
+
 // --- Config defaults -------------------------------------------------------
-const config = Config({});
-assert.equal(config.apiUrl, "http://127.0.0.1:28888");
-assert.equal(config.bankId, "dsh");
-assert.deepEqual(config.recallTypes, ["observation"]);
-assert.equal(config.autoRecall, true);
-assert.equal(config.autoRetain, true);
-assert.deepEqual(config.retainTags, ["source:dsh"]);
-console.log("OK  Config defaults resolve");
+// A `volatile()` schema resolves its fields into reactive references (the same
+// shape the Loader hands a live composition), so defaults are read through
+// `.get()` here exactly as the plugin's readConfig does.
+const unwrap = (value) =>
+	value !== null && typeof value === "object" && typeof value.get === "function"
+		? value.get()
+		: value;
+{
+	const config = Config({});
+	assert.equal(unwrap(config.apiUrl), "http://127.0.0.1:28888");
+	assert.equal(unwrap(config.bankId), "dsh");
+	assert.deepEqual(unwrap(config.recallTypes), ["observation"]);
+	assert.equal(unwrap(config.autoRecall), true);
+	assert.equal(unwrap(config.autoRetain), true);
+	assert.deepEqual(unwrap(config.retainTags), ["source:dsh"]);
+	assert.equal(unwrap(config.recallTimeoutMs), 8000);
+	console.log("OK  Config defaults resolve (volatile fields via .get())");
+}
 
 // --- capture listeners -----------------------------------------------------
 const listeners = new Map();
@@ -47,20 +63,60 @@ const ctx = {
 		debug: (m) => logs.push(`debug: ${m}`)
 	}
 };
-apply(ctx, config);
+apply(ctx, Config({}));
 assert.ok(listeners.has("agent/pre-step"), "pre-step listener registered");
 assert.ok(listeners.has("session/event"), "session/event listener registered");
 assert.deepEqual(listeners.get("agent/pre-step").opts, { prepend: true });
 console.log("OK  listeners registered (pre-step prepend, session/event)");
 
-const fakeAgent = (events = [], parentSession = undefined) => ({
-	session: { events, header: parentSession ? { parentSession } : {}, id: "s-test" }
-});
 const userMsg = (text) => ({
 	role: "user",
 	content: [{ type: "text", text }],
 	source: { kind: "user" }
 });
+/**
+ * Agent mock shaped like the 0.2.0-rc.1 Agent: `session.snapshotEvents()` is the
+ * supported log reader, `session.header.parentSession` marks a child session.
+ */
+const fakeAgent = (events = [], parentSession = undefined) => ({
+	session: {
+		snapshotEvents: () => events,
+		header: parentSession ? { parentSession } : {},
+		id: "s-test"
+	}
+});
+
+// --- config fields: plain values and reactive references -------------------
+{
+	const refValue = (value) => ({ get: () => value });
+	const refCtx = {
+		on(event, listener) {
+			listeners.set(`ref:${event}`, listener);
+		},
+		logger: ctx.logger
+	};
+	const refsConfig = {
+		enabled: refValue(true),
+		apiUrl: refValue("http://10.1.2.3:28888"),
+		bankId: refValue("ref-bank"),
+		recallBudget: refValue("high")
+	};
+	apply(refCtx, refsConfig);
+	const preStepRefs = listeners.get("ref:agent/pre-step");
+	calls.length = 0;
+	const decision = await preStepRefs(
+		{ agent: fakeAgent(), turn: 1, step: 1, signal: AbortSignal.timeout(1000) },
+		async () => ({ kind: "enter", messages: [userMsg("reactive config question")] })
+	);
+	assert.equal(decision.messages.length, 2, "volatile references drive recall");
+	assert.equal(new URL(calls[0].url).host, "10.1.2.3:28888");
+	assert.equal(
+		new URL(calls[0].url).pathname,
+		"/v1/default/banks/ref-bank/memories/recall"
+	);
+	assert.equal(JSON.parse(calls[0].init.body).budget, "high");
+	console.log("OK  volatile config references are read through .get()");
+}
 
 // --- pre-step injection ----------------------------------------------------
 calls.length = 0;
@@ -74,9 +130,12 @@ assert.equal(decision.kind, "enter");
 assert.equal(decision.messages.length, 2);
 const injected = decision.messages[1];
 assert.equal(injected.role, "user");
-assert.equal(injected.source.kind, "plugin");
-assert.equal(injected.source.plugin, "hindsight-memory");
+assert.equal(injected.source.kind, "hindsight-memory");
+assert.equal(injected.source.form, "snapshot");
+assert.equal(injected.source.sections[0].name, "hindsight-memory");
+assert.equal(injected.source.sections[0].text, injected.content[0].text);
 assert.ok(injected.id, "injected message carries an id");
+assert.ok(Object.isFrozen(injected), "injected message is frozen");
 assert.match(injected.content[0].text, /192\.168\.1\.1/);
 assert.match(injected.content[0].text, /Relevant memories from past conversations/);
 assert.equal(calls.length, 1);
@@ -85,7 +144,7 @@ const recallBody = JSON.parse(calls[0].init.body);
 assert.equal(recallBody.query, "我的 NAS IP 是多少?");
 assert.deepEqual(recallBody.types, ["observation"]);
 assert.equal(recallBody.budget, "low");
-console.log("OK  pre-step injects plugin-sourced memory message (recall body valid)");
+console.log("OK  pre-step injects a snapshot-sourced memory message (recall body valid)");
 
 // --- pre-step: <system-reminder> blocks are stripped from the query ---------
 calls.length = 0;
@@ -129,12 +188,31 @@ assert.equal(dOnlyReminder.messages.length, 1, "nothing injected when only remin
 assert.equal(calls.length, 0, "no recall call for reminder-only messages");
 console.log("OK  reminder-only user text skips recall entirely");
 
+// --- pre-step: a non-user source kind is never queried ----------------------
+calls.length = 0;
+const dSynthetic = await preStep(
+	{ agent: fakeAgent(), turn: 1, step: 1, signal },
+	async () => ({
+		kind: "enter",
+		messages: [
+			{
+				role: "user",
+				content: [{ type: "text", text: "Time sampled while preparing turn 1" }],
+				source: { kind: "time-context", form: "snapshot", sections: [] }
+			}
+		]
+	})
+);
+assert.equal(dSynthetic.messages.length, 1, "synthetic context is not a recall query");
+assert.equal(calls.length, 0, "harness-injected context never reaches Hindsight");
+console.log("OK  non-user source kinds are ignored (per-producer source kinds)");
+
 // --- pre-step: query falls back to session history -------------------------
 calls.length = 0;
 const agentWithHistory = fakeAgent([
 	{ type: "turn/start", time: 1, data: { turn: 1 } },
 	{ type: "user/message", time: 2, data: userMsg("earlier question about searxng") },
-	{ type: "assistant/message", time: 3, data: { message: { role: "assistant", content: [{ type: "text", text: "answer" }] } } }
+	{ type: "assistant/message", time: 3, data: { turn: 1, step: 1, message: { role: "assistant", content: [{ type: "text", text: "answer" }] } } }
 ]);
 const d2 = await preStep(
 	{ agent: agentWithHistory, turn: 1, step: 1, signal },
@@ -215,115 +293,172 @@ console.log("OK  recall failure degrades silently (chat unaffected)");
 
 // --- subagent exclusion ----------------------------------------------------
 restoreSuccessFetch();
-const cfgNoSub = Config({ includeSubagents: false });
-const listenersNoSub = new Map();
-apply(
-	{ on: (event, listener) => listenersNoSub.set(event, listener), logger: ctx.logger },
-	cfgNoSub
-);
-const d5 = await listenersNoSub.get("agent/pre-step")(
-	{ agent: fakeAgent([], "parent-123"), turn: 1, step: 1, signal },
-	async () => ({ kind: "enter", messages: [userMsg("subagent task")] })
-);
-assert.equal(
-	d5.messages.length, 1,
-	"includeSubagents=false excludes child sessions"
-);
-console.log("OK  child sessions excludable via includeSubagents=false");
+{
+	const listenersNoSub = new Map();
+	apply(
+		{ on: (event, listener) => listenersNoSub.set(event, listener), logger: ctx.logger },
+		Config({ includeSubagents: false })
+	);
+	const d5 = await listenersNoSub.get("agent/pre-step")(
+		{ agent: fakeAgent([], "parent-123"), turn: 1, step: 1, signal },
+		async () => ({ kind: "enter", messages: [userMsg("subagent task")] })
+	);
+	assert.equal(d5.messages.length, 1, "includeSubagents=false excludes child sessions");
+	console.log("OK  child sessions excludable via includeSubagents=false");
+}
 
-// --- session/event retain --------------------------------------------------
+// --- session/event retain (append-driven) ----------------------------------
 calls.length = 0;
 const sessionListener = listeners.get("session/event").listener;
-const events = [
-	{ type: "turn/start", seq: 0, time: 1, data: { turn: 1 } },
-	{ type: "user/message", seq: 1, time: 2, data: userMsg("记住：我的服务器叫 atlas") },
-	{
-		type: "assistant/message", seq: 2, time: 3,
-		data: { turn: 1, step: 1, message: { role: "assistant", content: [{ type: "text", text: "好的，我记住了：你的服务器叫 atlas。" }] } }
-	},
-	{ type: "turn/end", seq: 3, time: 4, data: { turn: 1, reason: { kind: "completed" } } }
-];
-const session = { id: "s-abc", events, firstLiveSeq: 0, header: {} };
-sessionListener(session);
-await new Promise((resolve) => setTimeout(resolve, 20));
-assert.equal(calls.length, 1, "one retain call fired");
-assert.match(calls[0].url, /\/v1\/default\/banks\/dsh\/memories$/);
-const retainBody = JSON.parse(calls[0].init.body);
-assert.equal(retainBody.async, true);
-assert.equal(retainBody.items.length, 1);
-assert.equal(retainBody.items[0].document_id, "dsh-s-abc");
-assert.equal(retainBody.items[0].tags[0], "source:dsh");
-assert.match(retainBody.items[0].content, /^User: 记住：我的服务器叫 atlas/);
-assert.match(retainBody.items[0].content, /Assistant: 好的，我记住了/);
-console.log("OK  turn-end retains User/Assistant transcript (body valid)");
-
-// --- resume: firstLiveSeq skips replayed history ---------------------------
-calls.length = 0;
-const resumed = { id: "s-abc", events, firstLiveSeq: events.length, header: {} };
-sessionListener(resumed);
-await new Promise((resolve) => setTimeout(resolve, 20));
-assert.equal(calls.length, 0, "seeded history is never re-retained");
-console.log("OK  resumed sessions skip seeded history (no duplicate retains)");
-
-// --- disposed/aborted turns skipped ----------------------------------------
-calls.length = 0;
-const aborted = {
-	id: "s-2",
-	events: [
-		...events.slice(0, 3),
-		{ type: "turn/end", seq: 3, time: 4, data: { turn: 1, reason: { kind: "aborted" } } }
-	],
-	firstLiveSeq: 0,
-	header: {}
-};
-sessionListener(aborted);
-await new Promise((resolve) => setTimeout(resolve, 20));
-assert.equal(calls.length, 0, "aborted turn is not retained");
-console.log("OK  aborted turns skipped");
-
-// --- plugin-sourced + tool events excluded from transcript -----------------
-calls.length = 0;
-const pluginMsg = {
-	role: "user",
-	content: [{ type: "text", text: "Relevant memories: x" }],
-	source: { kind: "plugin", plugin: "hindsight-memory" }
-};
-const mixed = {
-	id: "s-3",
-	events: [
+{
+	const session = { id: "s-abc", header: {} };
+	append(
+		sessionListener,
+		session,
 		{ type: "turn/start", seq: 0, time: 1, data: { turn: 1 } },
-		{ type: "user/message", seq: 1, time: 2, data: pluginMsg },
+		{ type: "user/message", seq: 1, time: 2, data: userMsg("记住：我的服务器叫 atlas") },
+		{
+			type: "assistant/message", seq: 2, time: 3,
+			data: { turn: 1, step: 1, message: { role: "assistant", content: [{ type: "text", text: "好的，我记住了：你的服务器叫 atlas。" }] } }
+		},
+		{ type: "turn/end", seq: 3, time: 4, data: { turn: 1, reason: { kind: "completed" } } }
+	);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(calls.length, 1, "one retain call fired at turn end");
+	assert.match(calls[0].url, /\/v1\/default\/banks\/dsh\/memories$/);
+	const retainBody = JSON.parse(calls[0].init.body);
+	assert.equal(retainBody.async, true);
+	assert.equal(retainBody.items.length, 1);
+	assert.equal(retainBody.items[0].document_id, "dsh-s-abc");
+	assert.equal(retainBody.items[0].tags[0], "source:dsh");
+	assert.match(retainBody.items[0].content, /^User: 记住：我的服务器叫 atlas/);
+	assert.match(retainBody.items[0].content, /Assistant: 好的，我记住了/);
+	console.log("OK  turn-end retains User/Assistant transcript (body valid)");
+}
+
+// --- mid-turn joins and seeded history never re-retain ---------------------
+calls.length = 0;
+{
+	// A resumed session publishes only appends: no `turn/start` was observed for
+	// this turn, so there is nothing to accumulate and nothing to retain.
+	const resumed = { id: "s-abc", header: {} };
+	append(
+		sessionListener,
+		resumed,
+		{ type: "user/message", seq: 40, time: 9, data: userMsg("seeded question") },
+		{ type: "turn/end", seq: 41, time: 10, data: { turn: 7, reason: { kind: "completed" } } }
+	);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(calls.length, 0, "seeded history is never re-retained");
+	console.log("OK  resumed/mid-turn sessions skip seeded history (no duplicate retains)");
+}
+
+// --- aborted turns skipped -------------------------------------------------
+calls.length = 0;
+{
+	const aborted = { id: "s-2", header: {} };
+	append(
+		sessionListener,
+		aborted,
+		{ type: "turn/start", seq: 0, time: 1, data: { turn: 1 } },
+		{ type: "user/message", seq: 1, time: 2, data: userMsg("this turn was cancelled") },
+		{
+			type: "assistant/message", seq: 2, time: 3,
+			data: { turn: 1, step: 1, message: { role: "assistant", content: [{ type: "text", text: "partial answer that is long enough to pass the threshold" }] } }
+		},
+		{ type: "turn/end", seq: 3, time: 4, data: { turn: 1, reason: { kind: "aborted" } } }
+	);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(calls.length, 0, "aborted turn is not retained");
+	console.log("OK  aborted turns skipped");
+}
+
+// --- plugin-sourced + synthetic events excluded from transcript ------------
+calls.length = 0;
+{
+	const synthetic = {
+		role: "user",
+		content: [{ type: "text", text: "Relevant memories: x" }],
+		source: { kind: "hindsight-memory", form: "snapshot", sections: [] }
+	};
+	const mixed = { id: "s-3", header: {} };
+	append(
+		sessionListener,
+		mixed,
+		{ type: "turn/start", seq: 0, time: 1, data: { turn: 1 } },
+		{ type: "user/message", seq: 1, time: 2, data: synthetic },
 		{ type: "user/message", seq: 2, time: 3, data: userMsg("real question") },
 		{
 			type: "assistant/message", seq: 3, time: 4,
 			data: { turn: 1, step: 1, message: { role: "assistant", content: [{ type: "text", text: "real answer with enough length to pass the minimum threshold check" }] } }
 		},
 		{ type: "turn/end", seq: 4, time: 5, data: { turn: 1, reason: { kind: "completed" } } }
-	],
-	firstLiveSeq: 0,
-	header: {}
-};
-sessionListener(mixed);
-await new Promise((resolve) => setTimeout(resolve, 20));
-assert.equal(calls.length, 1);
-const body3 = JSON.parse(calls[0].init.body);
-assert.ok(!body3.items[0].content.includes("Relevant memories"));
-assert.match(body3.items[0].content, /^User: real question/);
-console.log("OK  plugin-injected messages never enter retained transcripts");
+	);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(calls.length, 1);
+	const body3 = JSON.parse(calls[0].init.body);
+	assert.ok(!body3.items[0].content.includes("Relevant memories"));
+	assert.match(body3.items[0].content, /^User: real question/);
+	console.log("OK  plugin-injected messages never enter retained transcripts");
+}
+
+// --- short / assistant-less turns are skipped ------------------------------
+calls.length = 0;
+{
+	const short = { id: "s-4", header: {} };
+	append(
+		sessionListener,
+		short,
+		{ type: "turn/start", seq: 0, time: 1, data: { turn: 1 } },
+		{ type: "user/message", seq: 1, time: 2, data: userMsg("hi") },
+		{ type: "turn/end", seq: 2, time: 3, data: { turn: 1, reason: { kind: "blocked" } } }
+	);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(calls.length, 0, "a turn with no assistant text is not retained");
+	console.log("OK  assistant-less turns skipped");
+}
+
+// --- retainEveryNTurns throttles -------------------------------------------
+restoreSuccessFetch();
+calls.length = 0;
+{
+	const listenersThrottled = new Map();
+	apply(
+		{ on: (event, listener) => listenersThrottled.set(event, listener), logger: ctx.logger },
+		Config({ retainEveryNTurns: 2 })
+	);
+	const throttled = listenersThrottled.get("session/event");
+	const session = { id: "s-5", header: {} };
+	for (let turn = 1; turn <= 4; turn++) {
+		append(
+			throttled,
+			session,
+			{ type: "turn/start", seq: 0, time: turn, data: { turn } },
+			{ type: "user/message", seq: 1, time: turn, data: userMsg(`question number ${turn}`) },
+			{
+				type: "assistant/message", seq: 2, time: turn,
+				data: { turn, step: 1, message: { role: "assistant", content: [{ type: "text", text: `answer number ${turn} which is comfortably long enough` }] } }
+			},
+			{ type: "turn/end", seq: 3, time: turn, data: { turn, reason: { kind: "completed" } } }
+		);
+	}
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(calls.length, 2, "retainEveryNTurns=2 keeps every second turn");
+	console.log("OK  retainEveryNTurns throttles retains");
+}
 
 // ***************************************************************************
-// Settings-namespace wiring (enabled toggle, live scope adoption, base pick)
+// Config policy wiring (automatic page opt-out)
 // ***************************************************************************
 
-function makeSettingsAwareCtx(scopeImpl, logs2) {
-	const listeners2 = new Map();
-	const registrations = [];
+function makePolicyCtx(settingsImpl, logs2) {
 	let settingsCb;
+	let configureCalls = 0;
+	const effects = [];
 	return {
 		ctx: {
-			on(event, listener, opts) {
-				listeners2.set(event, { listener, opts });
-			},
+			fiber: { uid: "fiber-hindsight" },
+			on() {},
 			inject(services, cb) {
 				assert.deepEqual(services, ["settings"]);
 				settingsCb = cb;
@@ -336,110 +471,139 @@ function makeSettingsAwareCtx(scopeImpl, logs2) {
 		},
 		mount() {
 			settingsCb({
-				settings: {
-					register(ns, schema, opts) {
-						registrations.push({ ns, schema, opts });
-						return scopeImpl;
-					}
-				}
+				effect(cb) {
+					effects.push(cb());
+				},
+				settings: settingsImpl(() => {
+					configureCalls += 1;
+				})
 			});
 		},
-		registrations,
-		listeners: listeners2
+		get configureCalls() {
+			return configureCalls;
+		}
 	};
 }
 
-const scopeState = {
-	value: undefined,
-	watchers: [],
-	get() { return this.value; },
-	watch(fn) { this.watchers.push(fn); },
-	set(next) { this.value = next; for (const fn of this.watchers) fn(); }
-};
-
-// defaults when scope is absent ---------------------------------------------
-restoreSuccessFetch();
-calls.length = 0;
+// the host settings service disables the automatic page for this entry -------
 {
 	const logs2 = [];
-	const env = makeSettingsAwareCtx(scopeState, logs2);
-	apply(env.ctx, { apiUrl: "http://10.0.0.9:28888", bankId: "entry-bank" });
-	// settings service mounts later; before that the entry config rules
-	let preStep = env.listeners.get("agent/pre-step").listener;
-	const d = await preStep(
+	const env = makePolicyCtx(
+		(onConfigure) => ({
+			configure(presentation, owner) {
+				assert.deepEqual(presentation, { auto: false });
+				assert.equal(owner, env.ctx.fiber, "policy is registered for this plugin's fiber");
+				onConfigure();
+				return () => {};
+			}
+		}),
+		logs2
+	);
+	apply(env.ctx, Config({}));
+	env.mount();
+	assert.equal(env.configureCalls, 1, "settings.configure({auto:false}) called once");
+	console.log("OK  custom card opts out of the automatic settings page");
+}
+
+// a runtime without the settings service still runs -------------------------
+{
+	const logs2 = [];
+	const env = makePolicyCtx(() => ({}), logs2);
+	apply(env.ctx, Config({ apiUrl: "http://10.0.0.9:28888", bankId: "entry-bank" }));
+	// No mount(): the service never appears, and the plugin keeps its entry config.
+	assert.equal(env.configureCalls, 0);
+	const noService = { on(event, listener) { listeners.set(`noservice:${event}`, listener); }, logger: ctx.logger };
+	apply(noService, Config({ apiUrl: "http://10.0.0.9:28888", bankId: "entry-bank" }));
+	calls.length = 0;
+	const d = await listeners.get("noservice:agent/pre-step")(
 		{ agent: fakeAgent(), turn: 1, step: 1, signal: AbortSignal.timeout(1000) },
 		async () => ({ kind: "enter", messages: [userMsg("question")] })
 	);
-	assert.equal(d.messages.length, 2, "entry config drives behavior before settings mount");
+	assert.equal(d.messages.length, 2, "entry config drives behavior without a settings service");
 	assert.equal(new URL(calls[0].url).host, "10.0.0.9:28888", "recall used the entry-config URL");
-	// now the settings service appears; scope resolves schema defaults + base
-	scopeState.value = {
-		enabled: true,
-		apiUrl: "http://10.0.0.9:28888",
-		bankId: "entry-bank",
-		recallBudget: "mid",
-		autoRecall: true,
-		autoRetain: true,
-		recallTypes: ["observation"],
-		maxQueryChars: 800,
-		recallTimeoutMs: 3000,
-		maxMemories: 8,
-		maxBlockChars: 4000,
-		retainContext: "ctx",
-		retainTags: ["source:dsh"],
-		retainTimeoutMs: 15000,
-		maxRetainChars: 16000,
-		includeSubagents: true,
-		minRetainChars: 40,
-		retainEveryNTurns: 1,
-		verbose: false
-	};
-	env.mount();
-	assert.equal(env.registrations.length, 1, "namespace registered once");
-	assert.equal(env.registrations[0].ns, "hindsight-memory");
-	assert.equal(env.registrations[0].opts.base.apiUrl, "http://10.0.0.9:28888");
-	assert.equal(env.registrations[0].opts.base.bankId, "entry-bank");
-	assert.ok(logs2.some((l) => l.includes("settings namespace registered")));
-	// recall now goes to the scope URL (same here) — and hot watch works:
-	calls.length = 0;
-	preStep = env.listeners.get("agent/pre-step").listener;
-	const d2 = await preStep(
-		{ agent: fakeAgent(), turn: 2, step: 1, signal: AbortSignal.timeout(1000) },
-		async () => ({ kind: "enter", messages: [userMsg("question 2")] })
-	);
-	assert.equal(d2.messages.length, 2, "scope-resolved config drives injection after mount");
-	assert.equal(new URL(calls[0].url).pathname, "/v1/default/banks/entry-bank/memories/recall");
-	// flip enabled + budget live; watcher adopts without restart
-	scopeState.set({ ...scopeState.value, enabled: false, recallBudget: "high" });
-	const d3 = await preStep(
-		{ agent: fakeAgent(), turn: 3, step: 1, signal: AbortSignal.timeout(1000) },
-		async () => ({ kind: "enter", messages: [userMsg("question 3")] })
-	);
-	assert.equal(d3.messages.length, 1, "enabled=false stops injection live (base message only, nothing appended)");
-	assert.equal(calls.length, 1, "no recall request while disabled");
-	console.log("OK  settings namespace registered; base picked; live toggle works");
+	console.log("OK  runs without the settings service (entry config rules)");
 }
 
-// enabled=false also gates retain --------------------------------------------
-restoreSuccessFetch();
-calls.length = 0;
+// a settings service that cannot register the policy is contained -----------
 {
 	const logs2 = [];
-	const env = makeSettingsAwareCtx(scopeState, logs2);
-	apply(env.ctx, {});
+	const env = makePolicyCtx(
+		() => ({
+			configure() {
+				throw new Error("no policy allowed");
+			}
+		}),
+		logs2
+	);
+	apply(env.ctx, Config({}));
 	env.mount();
-	const retainListener = env.listeners.get("session/event").listener;
-	const events = [
+	assert.ok(
+		logs2.some((l) => l.includes("settings page policy failed")),
+		"a failing policy is logged, not thrown"
+	);
+	console.log("OK  settings policy failure is contained");
+}
+
+// --- enabled=false gates both halves ---------------------------------------
+calls.length = 0;
+{
+	const listenersOff = new Map();
+	apply(
+		{ on: (event, listener) => listenersOff.set(event, listener), logger: ctx.logger },
+		Config({ enabled: false })
+	);
+	const off = listenersOff.get("agent/pre-step");
+	const dOff = await off(
+		{ agent: fakeAgent(), turn: 1, step: 1, signal },
+		async () => ({ kind: "enter", messages: [userMsg("question while disabled")] })
+	);
+	assert.equal(dOff.messages.length, 1, "enabled=false stops injection");
+	assert.equal(calls.length, 0, "no recall request while disabled");
+
+	const session = { id: "s-9", header: {} };
+	append(
+		listenersOff.get("session/event"),
+		session,
 		{ type: "turn/start", seq: 0, time: 1, data: { turn: 1 } },
 		{ type: "user/message", seq: 1, time: 2, data: userMsg("hello there, remembering things") },
-		{ type: "assistant/message", seq: 2, time: 3, data: { turn: 1, step: 1, message: { role: "assistant", content: [{ type: "text", text: "a sufficiently long assistant answer for the threshold" }] } } },
+		{
+			type: "assistant/message", seq: 2, time: 3,
+			data: { turn: 1, step: 1, message: { role: "assistant", content: [{ type: "text", text: "a sufficiently long assistant answer for the threshold" }] } }
+		},
 		{ type: "turn/end", seq: 3, time: 4, data: { turn: 1, reason: { kind: "completed" } } }
-	];
-	retainListener({ id: "s-9", events, firstLiveSeq: 0, header: {} });
+	);
 	await new Promise((resolve) => setTimeout(resolve, 20));
-	assert.equal(calls.length, 0, "enabled=false stops retain live");
-	assert.ok(scopeState.value.enabled === false);
-	console.log("OK  disabled plugin skips retain as well");
+	assert.equal(calls.length, 0, "enabled=false stops retain too");
+	console.log("OK  disabled plugin skips recall and retain");
+}
+
+// --- a live edit is picked up on the next turn -----------------------------
+calls.length = 0;
+{
+	let live = { enabled: true, apiUrl: "http://127.0.0.1:28888", bankId: "live-bank", autoRecall: true, autoRetain: true };
+	const liveCtx = { on(event, listener) { listeners.set(`live:${event}`, listener); }, logger: ctx.logger };
+	apply(liveCtx, {
+		enabled: { get: () => live.enabled },
+		apiUrl: { get: () => live.apiUrl },
+		bankId: { get: () => live.bankId },
+		autoRecall: { get: () => live.autoRecall },
+		autoRetain: { get: () => live.autoRetain }
+	});
+	const livePreStep = listeners.get("live:agent/pre-step");
+	const dBefore = await livePreStep(
+		{ agent: fakeAgent(), turn: 1, step: 1, signal },
+		async () => ({ kind: "enter", messages: [userMsg("first question")] })
+	);
+	assert.equal(dBefore.messages.length, 2);
+	assert.equal(new URL(calls[0].url).pathname, "/v1/default/banks/live-bank/memories/recall");
+	live = { ...live, enabled: false, bankId: "switched-bank" };
+	const dAfter = await livePreStep(
+		{ agent: fakeAgent(), turn: 1, step: 1, signal },
+		async () => ({ kind: "enter", messages: [userMsg("second question")] })
+	);
+	assert.equal(dAfter.messages.length, 1, "a volatile edit stops injection without a restart");
+	assert.equal(calls.length, 1, "no recall request after the live toggle");
+	console.log("OK  volatile edits apply live (no restart, no re-registration)");
 }
 
 // ***************************************************************************
