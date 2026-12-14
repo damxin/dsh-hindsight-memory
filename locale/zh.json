@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Hindsight 记忆",
+    "description": "给 Agent 加上长期记忆：每次模型调用前自动注入相关记忆，每轮对话结束后自动留存。不向 Agent 暴露任何工具。"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Hindsight memory",
+    "description": "Gives the agent long-term memory: relevant past memories are injected before each model call, and every finished turn is retained afterwards. No agent tools are exposed."
+  }
+}

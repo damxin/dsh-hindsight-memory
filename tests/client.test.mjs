@@ -1,5 +1,5 @@
 /**
- * Browser-half contract test for dsh-hindsight-memory on DSH 0.2.0-rc.1.
+ * Browser-half contract test for dsh-hindsight-memory on DSH 0.3.0-rc.2.
  *
  * Loads lib/client.js exactly as the web client's module loader does — through
  * `window.__ModuleLoader__.load({ id, factory })` — with `react` stubbed, then
@@ -12,6 +12,8 @@
  *   - the page is a top-level `settings.section` entry registered under this
  *     entry's id, unconditionally (a gated registration fails silently),
  *   - the page renders both while the namespace is served and while it is not.
+ *   - the snapshot shape is the runtime's `ConfigFormSnapshot`:
+ *     `status`/`value`/`base`/`user`/`revision`/`writable`.
  *
  * Run: node tests/client.test.mjs
  */
@@ -72,8 +74,7 @@ const READY_SNAPSHOT = {
 	base: {},
 	user: { bankId: "dsh" },
 	revision: 7,
-	writable: true,
-	mode: "host"
+	writable: true
 };
 
 /**
@@ -207,8 +208,7 @@ for (const [status, needle] of [
 		base: undefined,
 		user: undefined,
 		revision: undefined,
-		writable: false,
-		mode: "memory"
+		writable: false
 	});
 	const rendered = treeOf(off.component(off.face));
 	assert.ok(

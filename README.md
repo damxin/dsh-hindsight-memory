@@ -4,16 +4,17 @@
 **管线级长期记忆**：不暴露任何 agent 工具，模型调用前后自动完成记忆的注入与留存
 （即 Hermes Agent 的 `pre_llm_call` / `post_llm_call` 钩子模式）。
 
-> **运行时要求：DeepSeek Harness `0.2.0-rc.1`。** 插件在
-> `package.json` 中把这些 `@deepseek-ai/dsh-*` 包声明为 peer，profile 的兼容性
-> 闸门会在不匹配的 dsh 上直接拒载，而不是运行期静默失灵。
+> **运行时要求：DeepSeek Harness `0.3.0-rc.2`。** 插件在 `package.json` 的
+> `engines.dsh` 中声明支持的 dsh 版本（`^0.3.0-rc.2`），profile 的兼容性闸门会在
+> 不匹配的 dsh 上直接拒载，而不是运行期静默失灵。`engines.dsh` 一旦存在就单独作数，
+> `@deepseek-ai/dsh-*` peer 仅作参考。
 
 ## 工作原理
 
 | 钩子 | DSH 事件 | 行为 |
 |---|---|---|
-| Auto-Recall | `agent/pre-step`（waterfall） | **每轮一次**（对齐 Hermes 的 prologue 语义）：仅在 turn 的第一个 LLM 调用（step 1）前，取最新用户消息（≤800 字符）作 query 调 Hindsight `recall`，把相关记忆作为一条 user 消息追加进步骤批次（source `kind: "hindsight-memory"`、`form: "snapshot"`）。后续 step 不再召回——turn 级 WeakMap 认领（防重放），工具循环内复用 step 1 已持久化的那一块。**琐碎输入跳过**（对齐 Hermes `is_trivial_prompt`）：“好的/嗯/ok/谢谢/继续”等寒暄确认及 `/` 斜杠命令不发起召回。 |
-| Auto-Retain | `session/event`（observer） | 每次 append 都投递一次（0.2.0-rc.1 起事件带 `(session, event)` 参数）：按 `turn/start → user/message / assistant/message → turn/end` 增量累积该轮 User/Assistant 文本，`turn/end` 时异步 `retain` 入库（fire-and-forget，绝不阻塞循环），`aborted` 轮次跳过。 |
+| Auto-Recall | `agent/pre-step`（waterfall） | **每轮一次**（对齐 Hermes 的 prologue 语义）：仅在 turn 的第一个 LLM 调用（step 1）前，取最新用户消息（≤800 字符）作 query 调 Hindsight `recall`，把相关记忆作为一条 user 消息追加进步骤批次（source `kind: "hindsight-memory"`、`form: "snapshot"`，正文按 harness 惯例装在 `<system-reminder>` 框内，模型据此知道这是上下文而非用户原话）。后续 step 不再召回——turn 级 WeakMap 认领（防重放），工具循环内复用 step 1 已持久化的那一块。**琐碎输入跳过**（对齐 Hermes `is_trivial_prompt`）：“好的/嗯/ok/谢谢/继续”等寒暄确认及 `/` 斜杠命令不发起召回。 |
+| Auto-Retain | `session/event`（observer） | 每次 append 都投递一次（事件带 `(session, event)` 参数）：按 `turn/start → user/message / assistant/message → turn/end` 增量累积该轮 User/Assistant 文本，`turn/end` 时异步 `retain` 入库（fire-and-forget，绝不阻塞循环），`aborted` 轮次跳过。 |
 
 - 标题生成、会话摘要等内务 LLM 调用不经过 agent loop，**天然不受记忆注入污染**。
 - 留存是 append 驱动的：被播种（resume/restore）的历史事件不会重新发布，因此
@@ -40,7 +41,7 @@
 每字段支持「重置」（清除用户层覆盖，回退到组合层配置值）；保存失败时保留草稿可修正重试。
 页面**无条件注册**：宿主未提供该命名空间（或插件未激活）时显示明确提示，而不是整页消失。
 
-配置分层遵循 DSH 0.2.0-rc.1 语义：**schema 默认值 ← 组合层 entry config（bundle
+配置分层遵循 DSH 0.3.0-rc.2 语义：**schema 默认值 ← 组合层 entry config（bundle
 patch / profile patch）← 用户层**。本插件没有单独的设置文档，所谓「用户层」就是
 profile 文档里那条 `hindsight-memory` entry 的 `config`；因为字段都声明了
 `volatile()`，保存后下一轮即可生效，**无需重启**。
@@ -92,7 +93,7 @@ hindsight-memory: active (api=… bank=… enabled=true)
 ## 测试
 
 ```sh
-node tests/plugin.test.mjs    # 宿主半侧：25 项（config 引用、召回、留存、节流…）
+node tests/plugin.test.mjs    # 宿主半侧：27 项（config 引用、召回、留存、节流…）
 node tests/client.test.mjs    # 浏览器半侧：按 __ModuleLoader__ 契约加载并驱动 slot 注册
 ```
 
